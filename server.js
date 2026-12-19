@@ -13,6 +13,10 @@ import { pathToFileURL } from 'node:url';
 // supplies that header per user through its apiKey/customUserVars support.
 // No OAuth. No Fireworks. No key is persisted on disk.
 //
+// Image editing: pass source image URL(s) in image_urls. The server downloads
+// each one (from hosts listed in REFERENCE_FETCH_HOSTS), inlines it as a
+// base64 data URL and forwards it to OpenRouter as input_references.
+//
 // OpenRouter API reference: https://openrouter.ai/docs/api-reference/images
 // ---------------------------------------------------------------------------
 
@@ -21,6 +25,12 @@ const DEFAULT_ASPECT_RATIO = 'auto';
 const DEFAULT_OUTPUT_FORMAT = 'png';
 const DEFAULT_IMAGE_MODEL = 'recraft/recraft-v4.1-flash-v2:free';
 const MAX_ERROR_TEXT = 800;
+const MAX_REFERENCE_IMAGES = 16;
+const DEFAULT_EDIT_PROMPT_PREFIX =
+  'Edit the provided reference image instead of creating a new design. ' +
+  'Keep everything that is not mentioned in the requested change identical to the source image: ' +
+  'composition, shapes, lettering and letter spacing, proportions, layout, colors and background. ' +
+  'Do not redraw, restyle, add or remove elements. Requested change:';
 
 const ASPECT_RATIOS = [
   'auto',
@@ -51,6 +61,7 @@ const ALLOWED_ARG_KEYS = new Set([
   'output_format',
   'background',
   'seed',
+  'image_urls',
 ]);
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
@@ -74,6 +85,14 @@ function parseBoolean(value, fallback) {
   if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
   if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
   throw new Error(`Invalid boolean value: ${value}`);
+}
+
+function parseHostList(value, fallback) {
+  if (value === undefined || value === null) return fallback;
+  return String(value)
+    .split(',')
+    .map((host) => host.trim().toLowerCase())
+    .filter(Boolean);
 }
 
 /**
@@ -123,6 +142,20 @@ export function loadConfig(env = process.env) {
     logRequests: parseBoolean(env.LOG_REQUESTS, true),
     appTitle: env.OPENROUTER_APP_TITLE ? String(env.OPENROUTER_APP_TITLE).trim() : 'openrouter-image-mcp',
     appReferer: env.OPENROUTER_APP_REFERER ? String(env.OPENROUTER_APP_REFERER).trim() : '',
+    // Hosts whose reference images this server downloads and inlines as base64.
+    // Set REFERENCE_FETCH_HOSTS= (empty) to pass all URLs through unchanged.
+    referenceFetchHosts: parseHostList(env.REFERENCE_FETCH_HOSTS, ['openrouter.ai']),
+    referenceFetchTimeoutMs: parseInteger(env.REFERENCE_FETCH_TIMEOUT_MS, 30000, 'REFERENCE_FETCH_TIMEOUT_MS', {
+      min: 1000,
+      max: 120000,
+    }),
+    maxReferenceBytes: parseInteger(env.MAX_REFERENCE_BYTES, 20_000_000, 'MAX_REFERENCE_BYTES', {
+      min: 1024,
+      max: 50_000_000,
+    }),
+    // Prepended to the prompt when image_urls is used. Set EDIT_PROMPT_PREFIX= (empty) to disable.
+    editPromptPrefix:
+      env.EDIT_PROMPT_PREFIX === undefined ? DEFAULT_EDIT_PROMPT_PREFIX : String(env.EDIT_PROMPT_PREFIX).trim(),
   };
 }
 
@@ -198,6 +231,30 @@ export function validateGenerateArgs(args, config) {
     throw new Error('seed must be an integer');
   }
 
+  // Reference images must be HTTP(S) URLs: no file:, ftp:, javascript:, etc.
+  const imageUrls = args.image_urls === undefined ? [] : args.image_urls;
+  if (!Array.isArray(imageUrls)) {
+    throw new Error('image_urls must be an array of HTTP(S) image URLs');
+  }
+  if (imageUrls.length > MAX_REFERENCE_IMAGES) {
+    throw new Error(`image_urls must contain no more than ${MAX_REFERENCE_IMAGES} URLs`);
+  }
+  const normalizedImageUrls = imageUrls.map((value, index) => {
+    if (typeof value !== 'string' || value.trim() === '') {
+      throw new Error(`image_urls[${index}] must be a non-empty URL`);
+    }
+    let parsed;
+    try {
+      parsed = new URL(value.trim());
+    } catch {
+      throw new Error(`image_urls[${index}] must be a valid HTTP(S) URL`);
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      throw new Error(`image_urls[${index}] must use http or https`);
+    }
+    return parsed.toString();
+  });
+
   const request = {
     model: model.trim(),
     prompt: args.prompt.trim(),
@@ -210,6 +267,16 @@ export function validateGenerateArgs(args, config) {
   if (hasSize) request.size = args.size.trim();
   if (background !== undefined) request.background = background;
   if (seed !== undefined) request.seed = seed;
+  if (normalizedImageUrls.length > 0) {
+    request.input_references = normalizedImageUrls.map((url) => ({
+      type: 'image_url',
+      image_url: { url },
+    }));
+    // Guardrail: whatever the agent model wrote, tell the image model this is an edit.
+    if (config.editPromptPrefix) {
+      request.prompt = `${config.editPromptPrefix} ${request.prompt}`;
+    }
+  }
   return request;
 }
 
@@ -233,6 +300,93 @@ export function extractApiKey(req, config = {}) {
   if (typeof custom === 'string' && custom.trim()) return custom.trim();
 
   return config.openRouterApiKey || '';
+}
+
+// ---------------------------------------------------------------------------
+// Reference image download (inlined as base64 data URLs)
+// ---------------------------------------------------------------------------
+
+class ReferenceImageError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ReferenceImageError';
+  }
+}
+
+function detectImageType(bytes, headerType) {
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return 'image/png';
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') {
+    return 'image/webp';
+  }
+  if (bytes.length >= 4 && bytes.toString('ascii', 0, 4) === 'GIF8') return 'image/gif';
+  if (headerType.startsWith('image/')) return headerType;
+  return null;
+}
+
+/**
+ * Download reference images from allow-listed hosts and replace their URLs with
+ * base64 data URLs. Signed URLs can expire or be unreachable for the provider,
+ * so sending the bytes is more reliable. URLs on other hosts are passed through
+ * unchanged. A failed download throws, so the agent gets a clear error instead
+ * of silently generating a brand-new image.
+ */
+async function inlineReferenceImages(request, { apiKey, config }) {
+  const refs = request.input_references;
+  if (!Array.isArray(refs) || refs.length === 0) return;
+
+  const allowedHosts = config.referenceFetchHosts ?? [];
+  const openRouterHost = new URL(config.openRouterApiBaseUrl).hostname.toLowerCase();
+  const timeoutMs = config.referenceFetchTimeoutMs ?? 30000;
+  const maxBytes = config.maxReferenceBytes ?? 20_000_000;
+
+  await Promise.all(
+    refs.map(async (ref, index) => {
+      const label = `reference ${index + 1}`;
+      const original = ref.image_url.url;
+      const parsed = new URL(original);
+      const host = parsed.hostname.toLowerCase();
+
+      if (parsed.protocol !== 'https:' || !allowedHosts.includes(host)) {
+        logInfo(config, `${label}: passing URL through unchanged (host ${host} is not in REFERENCE_FETCH_HOSTS)`);
+        return;
+      }
+
+      try {
+        // Only send the API key to OpenRouter itself, never to another allow-listed host.
+        const headers = host === openRouterHost ? { Authorization: `Bearer ${apiKey}` } : {};
+        const response = await fetch(original, { headers, signal: AbortSignal.timeout(timeoutMs) });
+        if (!response.ok) {
+          throw new ReferenceImageError(
+            `Could not download source image ${index + 1} (HTTP ${response.status}). ` +
+              'The URL may have expired (OpenRouter image URLs last about 24 hours) or be wrong. ' +
+              'Regenerate the image or supply a fresh URL.'
+          );
+        }
+        const bytes = Buffer.from(await response.arrayBuffer());
+        if (bytes.length === 0) {
+          throw new ReferenceImageError(`Source image ${index + 1} was empty.`);
+        }
+        if (bytes.length > maxBytes) {
+          throw new ReferenceImageError(`Source image ${index + 1} is larger than ${maxBytes} bytes.`);
+        }
+        const headerType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        const type = detectImageType(bytes, headerType);
+        if (!type) {
+          throw new ReferenceImageError(
+            `Source image ${index + 1} is not an image (content-type: ${headerType || 'unknown'}).`
+          );
+        }
+        ref.image_url.url = `data:${type};base64,${bytes.toString('base64')}`;
+        logInfo(config, `${label}: inlined ${bytes.length} bytes (${type})`);
+      } catch (error) {
+        if (error instanceof ReferenceImageError) throw error;
+        throw new ReferenceImageError(`Could not download source image ${index + 1}: ${error?.message || error}`);
+      }
+    })
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -307,7 +461,7 @@ function logInfo(config, message) {
  * Format the OpenRouter response as text URLs only. Any inline b64_json is
  * intentionally discarded so image bytes never enter the conversation.
  */
-function formatResult(data, { model, config }) {
+function formatResult(data, { model, config, referenceCount = 0 }) {
   const images = Array.isArray(data.data) ? data.data : [];
   const urls = [];
 
@@ -332,6 +486,7 @@ function formatResult(data, { model, config }) {
     created: data.created,
     expires_at: data.expires_at,
     usage: data.usage,
+    ...(referenceCount > 0 ? { reference_images_sent: referenceCount } : {}),
   };
 
   const urlLines = urls.map((url, index) => `${index + 1}. ${url}\n   ![generated image](${url})`);
@@ -370,14 +525,25 @@ async function handleGenerateImage(args, { apiKey, config }) {
   const target = request.size
     ? `size=${request.size}`
     : `aspect_ratio=${request.aspect_ratio ?? 'auto'}${request.resolution ? ` resolution=${request.resolution}` : ''}`;
-  logInfo(config, `received: model=${request.model} n=${request.n} ${target} promptChars=${request.prompt.length}`);
+  const referenceCount = Array.isArray(request.input_references) ? request.input_references.length : 0;
+  logInfo(
+    config,
+    `received: model=${request.model} n=${request.n} ${target} promptChars=${request.prompt.length} references=${referenceCount}`
+  );
+
+  try {
+    await inlineReferenceImages(request, { apiKey, config });
+  } catch (error) {
+    logInfo(config, `rejected: ${error.message}`);
+    return errorResult(error.message);
+  }
 
   try {
     const openRouterStarted = Date.now();
     const data = await callOpenRouter({ apiKey, body: request, config });
     const imageCount = Array.isArray(data.data) ? data.data.length : 0;
     logInfo(config, `openrouter responded in ${Date.now() - openRouterStarted}ms: ${imageCount} image(s)`);
-    const result = formatResult(data, { model: request.model, config });
+    const result = formatResult(data, { model: request.model, config, referenceCount });
     logInfo(config, `completed in ${Date.now() - startedAt}ms`);
     return result;
   } catch (error) {
@@ -411,15 +577,19 @@ export function buildTool(config) {
     name: TOOL_NAME,
     title: 'Generate image',
     description:
-      'Generate an image from a text prompt using OpenRouter image models. ' +
-      'Returns the full-quality image URL(s) as text only (image data is never embedded). ' +
-      'Present each result as a Markdown image (![generated image](URL)) plus the plain URL.',
+      'Generate a new image, or edit an existing one, using OpenRouter image models. ' +
+      'To edit or restyle an existing image, put its URL in image_urls (never only in the prompt) and make the prompt ' +
+      'describe just the change; the server sends the source image to the model and instructs it to preserve ' +
+      'everything else. ' +
+      'Returns generated image URL(s) as text. Present each result as a Markdown image ' +
+      '(![generated image](URL)) plus the plain URL.',
     inputSchema: {
       type: 'object',
       properties: {
         prompt: {
           type: 'string',
-          description: 'Text description of the image to generate.',
+          description:
+            'Text description of the image to generate. When image_urls is set, describe only the requested change.',
           minLength: 1,
         },
         model: {
@@ -466,6 +636,16 @@ export function buildTool(config) {
           type: 'integer',
           description: 'Optional seed for reproducibility, when supported by the model.',
         },
+        image_urls: {
+          type: 'array',
+          description:
+            'Source image URL(s) for editing or image-to-image generation. Supply the actual image URL of each ' +
+            'source image (for example a URL returned by an earlier generate_image call), not a page URL and not ' +
+            'a URL written inside the prompt. Maximum 16; model/provider support varies.',
+          minItems: 1,
+          maxItems: MAX_REFERENCE_IMAGES,
+          items: { type: 'string' },
+        },
       },
       required: ['prompt'],
       additionalProperties: false,
@@ -479,7 +659,9 @@ export function createMcpServer({ apiKey, config }) {
     {
       capabilities: { tools: {} },
       instructions:
-        'Use generate_image to create images with OpenRouter image models. ' +
+        'Use generate_image to create or edit images with OpenRouter image models. ' +
+        'For image edits, pass the source image URL(s) in the image_urls argument and keep the prompt to the ' +
+        'requested change; do not merely mention URLs in the prompt. ' +
         'The tool returns image URLs as text; present each image to the user as a Markdown image ' +
         '(![generated image](URL)) plus the plain URL. ' +
         'The OpenRouter API key is supplied per request through the Authorization header.',
