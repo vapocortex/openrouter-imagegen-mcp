@@ -1,3 +1,11 @@
+# Fork Updates
+
+This fork has been updated to enable image editing features, not just mere generation. By passing images to the model from any public URL. This means that if you are generating images through API you can usually paste the image URL back into your prompt and then specify changes, the model will access the image and perform the changes. Currently only supports URL. You can also upload images to any image hosting site (without paywalls or ad redirects, it has to be the direct image link) and the MCP server will provide that image to the model.
+
+Tested & working.
+
+* Pending: Update to enable direct upload from local files on user device.
+
 # OpenRouter Image Generation MCP Server
 
 Minimal [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http)
